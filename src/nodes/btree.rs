@@ -1192,6 +1192,7 @@ impl<'a, K, V, P: SharedPointerKind> Cursor<'a, K, V, P> {
     }
 
     /// Steps past the current equal-key pair, then skips shared subtrees.
+    #[inline]
     pub(crate) fn advance_skipping_shared<'b>(&mut self, other: &mut Cursor<'b, K, V, P>) {
         if !self.at_same_leaf_position(other) {
             match (self.advance_leaf(), other.advance_leaf()) {
