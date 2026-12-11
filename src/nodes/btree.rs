@@ -3,7 +3,6 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 use std::collections::VecDeque;
-use std::iter::FromIterator;
 use std::mem;
 use std::num::NonZeroUsize;
 use std::ops::{Bound, RangeBounds};
@@ -30,8 +29,8 @@ pub(crate) enum Node<K, V, P: SharedPointerKind> {
 
 impl<K: Ord + std::fmt::Debug, V: std::fmt::Debug, P: SharedPointerKind> Branch<K, V, P> {
     #[cfg(any(test, fuzzing))]
-    pub(crate) fn check_sane(&self, is_root: bool) -> usize {
-        assert!(self.keys.len() >= if is_root { 1 } else { MEDIAN - 1 });
+    fn check_sane(&self, is_root: bool, rightmost: bool) -> usize {
+        assert!(self.keys.len() >= if is_root { 1 } else { THIRD });
         assert_eq!(self.keys.len() + 1, self.children.len());
         assert!(self.keys.windows(2).all(|w| w[0] < w[1]));
         match &self.children {
@@ -41,7 +40,12 @@ impl<K: Ord + std::fmt::Debug, V: std::fmt::Debug, P: SharedPointerKind> Branch<
                     let right = &leaves[i + 1];
                     assert!(left.keys.last().unwrap().0 < right.keys.first().unwrap().0);
                 }
-                leaves.iter().map(|child| child.check_sane(false)).sum()
+                let (last, prefix) = leaves.split_last().unwrap();
+                prefix
+                    .iter()
+                    .map(|child| child.check_sane(THIRD))
+                    .sum::<usize>()
+                    + last.check_sane(if rightmost { 1 } else { THIRD })
             }
             Children::Branches { branches, level } => {
                 for i in 0..self.keys.len() {
@@ -50,26 +54,31 @@ impl<K: Ord + std::fmt::Debug, V: std::fmt::Debug, P: SharedPointerKind> Branch<
                     assert!(left.level() == level.get() - 1);
                     assert!(right.level() == level.get() - 1);
                 }
-                branches.iter().map(|child| child.check_sane(false)).sum()
+                let (last, prefix) = branches.split_last().unwrap();
+                prefix
+                    .iter()
+                    .map(|child| child.check_sane(false, false))
+                    .sum::<usize>()
+                    + last.check_sane(false, rightmost)
             }
         }
     }
 }
 impl<K: Ord + std::fmt::Debug, V: std::fmt::Debug> Leaf<K, V> {
     #[cfg(any(test, fuzzing))]
-    pub(crate) fn check_sane(&self, is_root: bool) -> usize {
+    fn check_sane(&self, min_keys: usize) -> usize {
         assert!(self.keys.windows(2).all(|w| w[0].0 < w[1].0));
-        assert!(self.keys.len() >= if is_root { 0 } else { THIRD });
+        assert!(self.keys.len() >= min_keys);
         self.keys.len()
     }
 }
 impl<K: Ord + std::fmt::Debug, V: std::fmt::Debug, P: SharedPointerKind> Node<K, V, P> {
     /// Check invariants
     #[cfg(any(test, fuzzing))]
-    pub(crate) fn check_sane(&self, is_root: bool) -> usize {
+    pub(crate) fn check_sane(&self) -> usize {
         match self {
-            Node::Branch(branch) => branch.check_sane(is_root),
-            Node::Leaf(leaf) => leaf.check_sane(is_root),
+            Node::Branch(branch) => branch.check_sane(true, true),
+            Node::Leaf(leaf) => leaf.check_sane(0),
         }
     }
 }
@@ -103,7 +112,7 @@ impl<K, V, P: SharedPointerKind> Node<K, V, P> {
 /// * keys.len() + 1 == children.len()
 /// * all children have level = level - 1 (or level is 1 and all children are leaves)
 /// * all keys in the subtree at children[i] are between keys[i - 1] (if i > 0) and keys[i] (if i < keys.len()).
-/// * root branch must have at least 1 key, whereas non-root branches must have at least MEDIAN - 1 keys
+/// * the root branch has at least one key. Other branches have at least `THIRD` keys.
 #[derive(Debug)]
 pub(crate) struct Branch<K, V, P: SharedPointerKind> {
     keys: Chunk<K, NODE_SIZE>,
@@ -128,6 +137,18 @@ pub(crate) enum Children<K, V, P: SharedPointerKind> {
 }
 
 impl<K, V, P: SharedPointerKind> Children<K, V, P> {
+    fn unit(child: Node<K, V, P>) -> Self {
+        match child {
+            Node::Leaf(leaf) => Self::Leaves {
+                leaves: Chunk::unit(leaf),
+            },
+            Node::Branch(branch) => Self::Branches {
+                level: NonZeroUsize::new(branch.level() + 1).unwrap(),
+                branches: Chunk::unit(branch),
+            },
+        }
+    }
+
     fn len(&self) -> usize {
         match self {
             Children::Leaves { leaves } => leaves.len(),
@@ -254,7 +275,7 @@ impl<K, V, P: SharedPointerKind> Branch<K, V, P> {
 /// Invariants:
 /// * keys are ordered and unique
 /// * leaf is the lowest level in the tree (level 0)
-/// * non-root leaves must have at least THIRD keys
+/// * non-root leaves have at least THIRD keys, with a minimum of one for the rightmost leaf
 #[derive(Debug)]
 pub(crate) struct Leaf<K, V> {
     keys: Chunk<(K, V), NODE_SIZE>,
@@ -322,7 +343,9 @@ impl<K: Ord + Clone, V: Clone, P: SharedPointerKind> Branch<K, V, P> {
         match &mut self.children {
             Children::Leaves { leaves } => {
                 let (left, mid, right) = match &leaves[left_idx..] {
-                    [left, mid, right, ..] => (&**left, &**mid, Some(&**right)),
+                    [left, mid, right, ..] if underflow_idx != 0 => {
+                        (&**left, &**mid, Some(&**right))
+                    }
                     [left, mid, ..] => (&**left, &**mid, None),
                     _ => return,
                 };
@@ -497,7 +520,7 @@ impl<K: Ord + Clone, V: Clone, P: SharedPointerKind> Branch<K, V, P> {
 }
 
 impl<K: Ord + Clone, V: Clone, P: SharedPointerKind> Branch<K, V, P> {
-    pub(crate) fn insert(&mut self, key: K, value: V) -> InsertAction<K, V, P> {
+    fn insert(&mut self, key: K, value: V) -> InsertAction<K, V, P> {
         let i = slice_ext::binary_search_by(&self.keys, |k| k.cmp(&key))
             .map(|x| x + 1)
             .unwrap_or_else(|x| x);
@@ -510,24 +533,45 @@ impl<K: Ord + Clone, V: Clone, P: SharedPointerKind> Branch<K, V, P> {
             }
         };
         match insert_action {
-            InsertAction::Split(new_key, new_node) if self.keys.len() >= NODE_SIZE => {
-                self.split_branch_insert(i, new_key, new_node)
-            }
             InsertAction::Split(separator, new_node) => {
-                self.keys.insert(i, separator);
-                self.children.insert(i + 1, new_node);
-                InsertAction::Inserted
+                self.insert_child_split(i, separator, new_node)
             }
             action => action,
         }
     }
+
+    fn append_right(&mut self, keys: Chunk<(K, V), NODE_SIZE>) -> InsertAction<K, V, P> {
+        let action = match &mut self.children {
+            Children::Leaves { leaves } => Leaf::append_right(leaves.last_mut().unwrap(), keys),
+            Children::Branches { branches, .. } => {
+                SharedPointer::make_mut(branches.last_mut().unwrap()).append_right(keys)
+            }
+        };
+        match action {
+            InsertAction::Split(separator, new_node) => {
+                self.insert_child_split(self.keys.len(), separator, new_node)
+            }
+            action => action,
+        }
+    }
+
+    fn insert_child_split(
+        &mut self,
+        i: usize,
+        separator: K,
+        new_node: Node<K, V, P>,
+    ) -> InsertAction<K, V, P> {
+        if self.keys.len() >= NODE_SIZE {
+            self.split_branch_insert(i, separator, new_node)
+        } else {
+            self.keys.insert(i, separator);
+            self.children.insert(i + 1, new_node);
+            InsertAction::Inserted
+        }
+    }
 }
 impl<K: Ord + Clone, V: Clone> Leaf<K, V> {
-    pub(crate) fn insert<P: SharedPointerKind>(
-        &mut self,
-        key: K,
-        value: V,
-    ) -> InsertAction<K, V, P> {
+    fn insert<P: SharedPointerKind>(&mut self, key: K, value: V) -> InsertAction<K, V, P> {
         match slice_ext::binary_search_by(&self.keys, |(k, _)| k.cmp(&key)) {
             Ok(i) => {
                 let (k, v) = mem::replace(&mut self.keys[i], (key, value));
@@ -540,6 +584,19 @@ impl<K: Ord + Clone, V: Clone> Leaf<K, V> {
             }
         }
     }
+
+    fn append_right<P: SharedPointerKind>(
+        leaf: &mut SharedPointer<Self, P>,
+        keys: Chunk<(K, V), NODE_SIZE>,
+    ) -> InsertAction<K, V, P> {
+        if leaf.keys.len() == NODE_SIZE {
+            let separator = keys.first().unwrap().0.clone();
+            InsertAction::Split(separator, Node::Leaf(SharedPointer::new(Leaf { keys })))
+        } else {
+            SharedPointer::make_mut(leaf).keys.extend(keys);
+            InsertAction::Inserted
+        }
+    }
 }
 impl<K: Ord + Clone, V: Clone, P: SharedPointerKind> Node<K, V, P> {
     pub(crate) fn insert(&mut self, key: K, value: V) -> InsertAction<K, V, P> {
@@ -547,6 +604,35 @@ impl<K: Ord + Clone, V: Clone, P: SharedPointerKind> Node<K, V, P> {
             Node::Branch(branch) => SharedPointer::make_mut(branch).insert(key, value),
             Node::Leaf(leaf) => SharedPointer::make_mut(leaf).insert(key, value),
         }
+    }
+
+    pub(crate) fn extend_sorted_tail(
+        &mut self,
+        first: (K, V),
+        entries: &mut impl Iterator<Item = (K, V)>,
+        size: &mut usize,
+    ) -> Option<(K, V)> {
+        let leaf = match self {
+            Node::Branch(branch) => branch.last_leaf().unwrap(),
+            Node::Leaf(leaf) => leaf,
+        };
+        if leaf.keys.last().is_some_and(|last| last.0 >= first.0) {
+            return Some(first);
+        }
+        let room = NODE_SIZE - leaf.keys.len();
+        let limit = if room == 0 { NODE_SIZE } else { room };
+
+        Leaf::for_each_sorted_chunk(first, entries, limit, |keys| {
+            let count = keys.len();
+            let action = match self {
+                Node::Branch(branch) => SharedPointer::make_mut(branch).append_right(keys),
+                Node::Leaf(leaf) => Leaf::append_right(leaf, keys),
+            };
+            if let InsertAction::Split(separator, right) = action {
+                self.grow_root(separator, right);
+            }
+            *size += count;
+        })
     }
 }
 impl<K: Ord + Clone, V: Clone, P: SharedPointerKind> Branch<K, V, P> {
@@ -647,20 +733,13 @@ impl<K: Ord + Clone, V: Clone, P: SharedPointerKind> Node<K, V, P> {
         }
     }
 
-    pub(crate) fn new_from_split(left: Self, separator: K, right: Self) -> Self {
-        Node::Branch(SharedPointer::new(Branch {
+    pub(crate) fn grow_root(&mut self, separator: K, right: Self) {
+        let mut children = Children::unit(mem::take(self));
+        children.insert(1, right);
+        *self = Node::Branch(SharedPointer::new(Branch {
             keys: Chunk::unit(separator),
-            children: match (left, right) {
-                (Node::Branch(left), Node::Branch(right)) => Children::Branches {
-                    level: NonZeroUsize::new(left.level() + 1).unwrap(),
-                    branches: Chunk::from_iter([left, right]),
-                },
-                (Node::Leaf(left), Node::Leaf(right)) => Children::Leaves {
-                    leaves: Chunk::from_iter([left, right]),
-                },
-                _ => panic!("mismatched split"),
-            },
-        }))
+            children,
+        }));
     }
 }
 
@@ -675,10 +754,14 @@ impl<K: Ord, V, P: SharedPointerKind> Branch<K, V, P> {
         }
     }
     fn max(&self) -> Option<&(K, V)> {
+        self.last_leaf()?.max()
+    }
+
+    fn last_leaf(&self) -> Option<&Leaf<K, V>> {
         let mut node = self;
         loop {
             match &node.children {
-                Children::Leaves { leaves } => return leaves.last()?.max(),
+                Children::Leaves { leaves } => return leaves.last().map(|leaf| &**leaf),
                 Children::Branches { branches, .. } => node = branches.last()?,
             }
         }
@@ -701,6 +784,35 @@ impl<K: Ord, V, P: SharedPointerKind> Branch<K, V, P> {
 }
 
 impl<K: Ord, V> Leaf<K, V> {
+    fn for_each_sorted_chunk(
+        mut first: (K, V),
+        entries: &mut impl Iterator<Item = (K, V)>,
+        mut limit: usize,
+        mut append: impl FnMut(Chunk<(K, V), NODE_SIZE>),
+    ) -> Option<(K, V)> {
+        // Stage each chunk before appending it so an iterator panic cannot leave a stale size.
+        loop {
+            let mut keys = Chunk::unit(first);
+            let next = loop {
+                let Some(entry) = entries.next() else {
+                    break None;
+                };
+                let ascending = keys.last().unwrap().0 < entry.0;
+                if !ascending || keys.len() == limit {
+                    break Some((entry, ascending));
+                }
+                keys.push_back(entry);
+            };
+            append(keys);
+            let (entry, ascending) = next?;
+            if !ascending {
+                return Some(entry);
+            }
+            first = entry;
+            limit = NODE_SIZE;
+        }
+    }
+
     fn min(&self) -> Option<&(K, V)> {
         self.keys.first()
     }
@@ -718,6 +830,62 @@ impl<K: Ord, V> Leaf<K, V> {
 }
 
 impl<K: Ord, V, P: SharedPointerKind> Node<K, V, P> {
+    pub(crate) fn from_sorted_prefix(
+        first: (K, V),
+        entries: &mut impl Iterator<Item = (K, V)>,
+    ) -> (Self, usize, Option<(K, V)>)
+    where
+        K: Clone,
+    {
+        let mut nodes = Vec::new();
+        let mut last = None;
+        let mut size = 0;
+        let rejected = Leaf::for_each_sorted_chunk(first, entries, NODE_SIZE, |keys| {
+            size += keys.len();
+            let leaf = Node::Leaf(SharedPointer::new(Leaf { keys }));
+            if let Some(previous) = last.replace(leaf) {
+                nodes.push(previous);
+            }
+        });
+        let last = last.unwrap();
+        let root = if nodes.is_empty() {
+            last
+        } else {
+            nodes.push(last);
+            Self::pack_nodes(nodes)
+        };
+        (root, size, rejected)
+    }
+
+    // Keep level packing shared across input iterator types.
+    #[inline(never)]
+    fn pack_nodes(mut nodes: Vec<Self>) -> Self
+    where
+        K: Clone,
+    {
+        while nodes.len() > 1 {
+            let mut level = nodes.into_iter();
+            nodes = Vec::with_capacity(level.len().div_ceil(NUM_CHILDREN));
+            while let Some(first) = level.next() {
+                // Reserve enough children for a final non-root branch.
+                let available = level.len() + 1;
+                let count = if available > NUM_CHILDREN {
+                    NUM_CHILDREN.min(available - MEDIAN)
+                } else {
+                    available
+                };
+                let mut children = Children::unit(first);
+                let mut keys = Chunk::new();
+                for child in level.by_ref().take(count - 1) {
+                    keys.push_back(child.min().unwrap().0.clone());
+                    children.insert(children.len(), child);
+                }
+                nodes.push(Node::Branch(SharedPointer::new(Branch { keys, children })));
+            }
+        }
+        nodes.pop().unwrap()
+    }
+
     pub(crate) fn min(&self) -> Option<&(K, V)> {
         match self {
             Node::Branch(branch) => branch.min(),
