@@ -533,11 +533,7 @@ where
         K: std::fmt::Debug,
         V: std::fmt::Debug,
     {
-        let size = self
-            .root
-            .as_ref()
-            .map(|root| root.check_sane(true))
-            .unwrap_or(0);
+        let size = self.root.as_ref().map(Node::check_sane).unwrap_or(0);
         assert_eq!(size, self.size);
     }
 }
@@ -702,8 +698,7 @@ where
             InsertAction::Replaced(old_key, old_value) => return Some((old_key, old_value)),
             InsertAction::Inserted => (),
             InsertAction::Split(separator, right) => {
-                let left = mem::take(root);
-                *root = Node::new_from_split(left, separator, right);
+                root.grow_root(separator, right);
             }
         }
         self.size += 1;
@@ -1760,8 +1755,34 @@ where
     where
         I: IntoIterator<Item = (RK, RV)>,
     {
-        for (key, value) in iter {
-            self.insert(From::from(key), From::from(value));
+        let mut entries = iter
+            .into_iter()
+            .map(|(key, value)| (key.into(), value.into()));
+        let next = if self.is_empty() {
+            let (root, size, next) = Node::from_sorted_prefix(&mut entries);
+            if size > 0 {
+                self.root = root;
+                self.size = size;
+            }
+            next
+        } else {
+            let Some(first) = entries.next() else {
+                return;
+            };
+            if entries.size_hint().1 == Some(0) {
+                Some(first)
+            } else {
+                self.root
+                    .as_mut()
+                    .unwrap()
+                    .extend_sorted_tail(first, &mut entries, &mut self.size)
+            }
+        };
+        if let Some((key, value)) = next {
+            self.insert(key, value);
+            for (key, value) in entries {
+                self.insert(key, value);
+            }
         }
     }
 }
@@ -2086,9 +2107,7 @@ where
         T: IntoIterator<Item = (RK, RV)>,
     {
         let mut m = GenericOrdMap::default();
-        for (k, v) in i {
-            m.insert(From::from(k), From::from(v));
-        }
+        m.extend(i);
         m
     }
 }
@@ -2349,6 +2368,161 @@ mod test {
     assert_not_impl_any!(OrdMap<*const i32, i32>: Send, Sync);
     assert_covariant!(OrdMap<T, i32> in T);
     assert_covariant!(OrdMap<i32, T> in T);
+
+    #[test]
+    fn collect_sorted_handles_partial_levels() {
+        use crate::nodes::btree::NODE_SIZE;
+
+        for n in [
+            0,
+            1,
+            NODE_SIZE - 1,
+            NODE_SIZE,
+            NODE_SIZE + 1,
+            NODE_SIZE * (NODE_SIZE + 1),
+            NODE_SIZE * (NODE_SIZE + 1) + 1,
+            NODE_SIZE * (NODE_SIZE + 1).pow(2) + 1,
+        ] {
+            let entries = (0..n).map(|i| (i * 2, i));
+            let mut map: OrdMap<usize, usize> = entries.clone().collect();
+            map.check_sane();
+            assert_eq!(map.len(), n);
+            assert!(map.iter().map(|(&k, &v)| (k, v)).eq(entries));
+            map.extend([(n * 2, n)]);
+            for key in (0..=n).rev() {
+                assert_eq!(map.remove(&(key * 2)), Some(key));
+            }
+            map.check_sane();
+        }
+    }
+
+    #[test]
+    fn collect_sorted_keeps_valid_branches_during_deletes() {
+        let n = 400usize;
+        let mut map: OrdMap<usize, usize> = (0..n).map(|key| (key, key)).collect();
+        for key in (0..n).rev() {
+            assert_eq!(map.remove(&key), Some(key));
+            map.check_sane();
+        }
+    }
+
+    #[test]
+    fn collect_and_extend_fall_back_at_the_first_disorder() {
+        use crate::nodes::btree::NODE_SIZE;
+
+        let n = 2 * NODE_SIZE * (NODE_SIZE + 1);
+        for base_size in [0, NODE_SIZE - 1, n] {
+            let before: OrdMap<usize, usize> = (0..base_size).map(|key| (key, key)).collect();
+            let entries = (base_size..base_size + n).map(|key| (key, key)).chain([
+                (base_size + n - 1, 0),
+                (0, n + 1),
+                (base_size + n, n + 2),
+                (0, n + 3),
+            ]);
+            let mut expected = before.clone();
+            for (key, value) in entries.clone() {
+                expected.insert(key, value);
+            }
+            let mut actual = before.clone();
+            actual.extend(entries.clone());
+            actual.check_sane();
+            assert_eq!(actual, expected);
+            if base_size == 0 {
+                assert_eq!(entries.collect::<OrdMap<usize, usize>>(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn extend_sorted_tail_keeps_full_leaves_shared() {
+        use crate::nodes::btree::NODE_SIZE;
+
+        let n = NODE_SIZE * (NODE_SIZE + 1);
+        let before: OrdMap<usize, usize> = (0..n).map(|key| (key, key)).collect();
+        let mut after = before.clone();
+        let tail = n..n + NODE_SIZE + 1;
+        after.extend(tail.clone().map(|key| (key, key)));
+        after.check_sane();
+        assert!(before
+            .values()
+            .zip(after.values())
+            .all(|(old, new)| std::ptr::eq(old, new)));
+        assert!(before
+            .diff(&after)
+            .map(|item| match item {
+                DiffItem::Add(&key, &value) => (key, value),
+                item => panic!("expected append, got {:?}", item),
+            })
+            .eq(tail.map(|key| (key, key))));
+    }
+
+    #[test]
+    fn extend_stops_at_the_first_none() {
+        for base_size in [0, 100] {
+            let mut map: OrdMap<usize, usize> = (0..base_size).map(|key| (key, key)).collect();
+            let mut entries =
+                IntoIterator::into_iter([Some((base_size, 1u8)), None, Some((base_size + 1, 2))]);
+            let mut entries = std::iter::from_fn(|| entries.next().flatten());
+            map.extend(&mut entries);
+            assert_eq!(map.len(), base_size + 1);
+            assert_eq!(entries.next(), Some((base_size + 1, 2)));
+        }
+    }
+
+    #[test]
+    fn extend_keeps_a_consistent_size_when_the_iterator_panics() {
+        use crate::nodes::btree::NODE_SIZE;
+
+        let n = NODE_SIZE * (NODE_SIZE + 1);
+        let mut map: OrdMap<usize, usize> = (0..n).map(|key| (key, key)).collect();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            map.extend((n..).map(|key| {
+                assert!(key < n + 2 * NODE_SIZE + 1);
+                (key, key)
+            }));
+        }));
+        assert!(result.is_err());
+        assert_eq!(map.len(), n + 2 * NODE_SIZE);
+        map.check_sane();
+    }
+
+    #[test]
+    fn right_edge_insert_keeps_full_leaves_shared() {
+        use crate::nodes::btree::NODE_SIZE;
+
+        for n in [NODE_SIZE, (NODE_SIZE + 1) * NODE_SIZE] {
+            let before: OrdMap<usize, usize> = (0..n).map(|key| (key, key)).collect();
+            let mut after = before.clone();
+            assert_eq!(after.insert(n, n), None);
+            after.check_sane();
+            assert!(before
+                .values()
+                .zip(after.values())
+                .all(|(old, new)| std::ptr::eq(old, new)));
+            assert!(before.diff(&after).eq([DiffItem::Add(&n, &n)]));
+            assert!(after.diff(&before).eq([DiffItem::Remove(&n, &n)]));
+
+            assert_eq!(after.remove(&n), Some(n));
+            after.check_sane();
+            assert_eq!(after, before);
+            for key in (0..n).rev() {
+                assert_eq!(after.remove(&key), Some(key));
+                after.check_sane();
+            }
+        }
+    }
+
+    #[test]
+    fn remove_from_left_leaf_with_sparse_right_edge() {
+        use crate::nodes::btree::NODE_SIZE;
+
+        let mut map: OrdMap<usize, usize> = (0..=2 * NODE_SIZE).map(|key| (key, key)).collect();
+        assert_eq!(map.remove(&NODE_SIZE), Some(NODE_SIZE));
+        for key in 0..NODE_SIZE {
+            assert_eq!(map.remove(&key), Some(key));
+            map.check_sane();
+        }
+    }
 
     #[test]
     fn iterates_in_order() {
