@@ -40,18 +40,12 @@ impl<K: Ord + std::fmt::Debug, V: std::fmt::Debug, P: SharedPointerKind> Branch<
                     let right = &leaves[i + 1];
                     assert!(left.keys.last().unwrap().0 < right.keys.first().unwrap().0);
                 }
-                leaves
+                let (last, prefix) = leaves.split_last().unwrap();
+                prefix
                     .iter()
-                    .enumerate()
-                    .map(|(i, child)| {
-                        let min_keys = if rightmost && i + 1 == leaves.len() {
-                            1
-                        } else {
-                            THIRD
-                        };
-                        child.check_sane(min_keys)
-                    })
-                    .sum()
+                    .map(|child| child.check_sane(THIRD))
+                    .sum::<usize>()
+                    + last.check_sane(if rightmost { 1 } else { THIRD })
             }
             Children::Branches { branches, level } => {
                 for i in 0..self.keys.len() {
@@ -60,11 +54,12 @@ impl<K: Ord + std::fmt::Debug, V: std::fmt::Debug, P: SharedPointerKind> Branch<
                     assert!(left.level() == level.get() - 1);
                     assert!(right.level() == level.get() - 1);
                 }
-                branches
+                let (last, prefix) = branches.split_last().unwrap();
+                prefix
                     .iter()
-                    .enumerate()
-                    .map(|(i, child)| child.check_sane(false, rightmost && i + 1 == branches.len()))
-                    .sum()
+                    .map(|child| child.check_sane(false, false))
+                    .sum::<usize>()
+                    + last.check_sane(false, rightmost)
             }
         }
     }
