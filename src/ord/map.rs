@@ -2352,6 +2352,7 @@ mod test {
     use std::collections::BTreeMap;
 
     use super::*;
+    use crate::nodes::btree::NODE_SIZE;
     use crate::proptest::*;
     #[rustfmt::skip]
     use ::proptest::num::{i16, usize};
@@ -2367,8 +2368,6 @@ mod test {
 
     #[test]
     fn collect_sorted_handles_partial_levels() {
-        use crate::nodes::btree::NODE_SIZE;
-
         for n in [
             0,
             1,
@@ -2404,8 +2403,6 @@ mod test {
 
     #[test]
     fn collect_and_extend_fall_back_at_the_first_disorder() {
-        use crate::nodes::btree::NODE_SIZE;
-
         let n = 2 * NODE_SIZE * (NODE_SIZE + 1);
         for base_size in [0, NODE_SIZE - 1, n] {
             let before: OrdMap<usize, usize> = (0..base_size).map(|key| (key, key)).collect();
@@ -2431,8 +2428,6 @@ mod test {
 
     #[test]
     fn extend_sorted_tail_keeps_full_leaves_shared() {
-        use crate::nodes::btree::NODE_SIZE;
-
         let n = NODE_SIZE * (NODE_SIZE + 1);
         let before: OrdMap<usize, usize> = (0..n).map(|key| (key, key)).collect();
         let mut after = before.clone();
@@ -2467,8 +2462,6 @@ mod test {
 
     #[test]
     fn extend_keeps_a_consistent_size_when_the_iterator_panics() {
-        use crate::nodes::btree::NODE_SIZE;
-
         let n = NODE_SIZE * (NODE_SIZE + 1);
         let mut map: OrdMap<usize, usize> = (0..n).map(|key| (key, key)).collect();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2484,8 +2477,6 @@ mod test {
 
     #[test]
     fn remove_from_left_leaf_with_sparse_right_edge() {
-        use crate::nodes::btree::NODE_SIZE;
-
         let mut map: OrdMap<usize, usize> = (0..=2 * NODE_SIZE).map(|key| (key, key)).collect();
         assert_eq!(map.remove(&NODE_SIZE), Some(NODE_SIZE));
         for key in 0..NODE_SIZE {
@@ -2738,7 +2729,6 @@ mod test {
 
     #[test]
     fn range_iter_big() {
-        use crate::nodes::btree::NODE_SIZE;
         use std::ops::Bound::Included;
         const N: usize = NODE_SIZE * NODE_SIZE * NODE_SIZE / 2; // enough for a sizeable 3 level tree
 
@@ -2952,6 +2942,38 @@ mod test {
             let map: OrdMap<i16, i16> =
                 FromIterator::from_iter(m.iter().map(|(k, v)| (*k, *v)));
             assert_eq!(m.len(), map.len());
+        }
+
+        #[test]
+        fn extend_populated_map(
+            base_size in 1usize..=2 * NODE_SIZE * (NODE_SIZE + 1),
+            batches in collection::vec(
+                (0usize..=2 * NODE_SIZE + 1, ::proptest::option::of(bool::ANY)),
+                1..8,
+            ),
+        ) {
+            let base = (1..=base_size).map(|i| (2 * i, 2 * i));
+            let mut map: OrdMap<usize, usize> = base.clone().collect();
+            let mut expected: BTreeMap<_, _> = base.collect();
+
+            for (run_len, disorder) in batches {
+                let max = *expected.last_key_value().unwrap().0;
+                let ascending = (1..=run_len).map(|i| {
+                    let key = max + 2 * i;
+                    (key, key)
+                });
+                let last = max + 2 * run_len;
+                let remainder = disorder.map(|duplicate| {
+                    let key = if duplicate { last } else { last - 1 };
+                    [(key, 0), (last + 2, last + 2)]
+                });
+                let entries = ascending.chain(remainder.into_iter().flatten());
+
+                map.extend(entries.clone());
+                expected.extend(entries);
+                map.check_sane();
+                assert!(map.iter().eq(expected.iter()));
+            }
         }
 
         #[test]
