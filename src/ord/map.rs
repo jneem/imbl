@@ -2652,7 +2652,9 @@ mod test {
     ///   `Remove` and the `Add` outright.
     #[test]
     fn diff_clone_derived_shared_structure() {
-        for n in [17usize, 40, 100] {
+        use crate::nodes::btree::NODE_SIZE;
+
+        for n in [17usize, 40, 100, NODE_SIZE * (NODE_SIZE + 2)] {
             let a: OrdMap<usize, usize> = (0..n).map(|i| (i * 10, 0usize)).collect();
             // Update every key, one at a time.
             for k in (0..n).map(|k| k * 10) {
