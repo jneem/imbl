@@ -1758,25 +1758,21 @@ where
         let mut entries = iter
             .into_iter()
             .map(|(key, value)| (key.into(), value.into()));
+        let Some(first) = entries.next() else {
+            return;
+        };
         let next = if self.is_empty() {
-            let (root, size, next) = Node::from_sorted_prefix(&mut entries);
-            if size > 0 {
-                self.root = root;
-                self.size = size;
-            }
+            let (root, size, next) = Node::from_sorted_prefix(first, &mut entries);
+            self.root = Some(root);
+            self.size = size;
             next
+        } else if entries.size_hint().1 == Some(0) {
+            Some(first)
         } else {
-            let Some(first) = entries.next() else {
-                return;
-            };
-            if entries.size_hint().1 == Some(0) {
-                Some(first)
-            } else {
-                self.root
-                    .as_mut()
-                    .unwrap()
-                    .extend_sorted_tail(first, &mut entries, &mut self.size)
-            }
+            self.root
+                .as_mut()
+                .unwrap()
+                .extend_sorted_tail(first, &mut entries, &mut self.size)
         };
         if let Some((key, value)) = next {
             self.insert(key, value);
