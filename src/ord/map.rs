@@ -2483,32 +2483,6 @@ mod test {
     }
 
     #[test]
-    fn right_edge_insert_keeps_full_leaves_shared() {
-        use crate::nodes::btree::NODE_SIZE;
-
-        for n in [NODE_SIZE, (NODE_SIZE + 1) * NODE_SIZE] {
-            let before: OrdMap<usize, usize> = (0..n).map(|key| (key, key)).collect();
-            let mut after = before.clone();
-            assert_eq!(after.insert(n, n), None);
-            after.check_sane();
-            assert!(before
-                .values()
-                .zip(after.values())
-                .all(|(old, new)| std::ptr::eq(old, new)));
-            assert!(before.diff(&after).eq([DiffItem::Add(&n, &n)]));
-            assert!(after.diff(&before).eq([DiffItem::Remove(&n, &n)]));
-
-            assert_eq!(after.remove(&n), Some(n));
-            after.check_sane();
-            assert_eq!(after, before);
-            for key in (0..n).rev() {
-                assert_eq!(after.remove(&key), Some(key));
-                after.check_sane();
-            }
-        }
-    }
-
-    #[test]
     fn remove_from_left_leaf_with_sparse_right_edge() {
         use crate::nodes::btree::NODE_SIZE;
 

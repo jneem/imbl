@@ -525,15 +525,16 @@ impl<K: Ord + Clone, V: Clone, P: SharedPointerKind> Branch<K, V, P> {
 }
 
 impl<K: Ord + Clone, V: Clone, P: SharedPointerKind> Branch<K, V, P> {
-    fn insert(&mut self, key: K, value: V, rightmost: bool) -> InsertAction<K, V, P> {
+    fn insert(&mut self, key: K, value: V) -> InsertAction<K, V, P> {
         let i = slice_ext::binary_search_by(&self.keys, |k| k.cmp(&key))
             .map(|x| x + 1)
             .unwrap_or_else(|x| x);
-        let rightmost = rightmost && i == self.keys.len();
         let insert_action = match &mut self.children {
-            Children::Leaves { leaves } => Leaf::insert(&mut leaves[i], key, value, rightmost),
+            Children::Leaves { leaves } => {
+                SharedPointer::make_mut(&mut leaves[i]).insert(key, value)
+            }
             Children::Branches { branches, .. } => {
-                SharedPointer::make_mut(&mut branches[i]).insert(key, value, rightmost)
+                SharedPointer::make_mut(&mut branches[i]).insert(key, value)
             }
         };
         match insert_action {
@@ -575,25 +576,15 @@ impl<K: Ord + Clone, V: Clone, P: SharedPointerKind> Branch<K, V, P> {
     }
 }
 impl<K: Ord + Clone, V: Clone> Leaf<K, V> {
-    fn insert<P: SharedPointerKind>(
-        leaf: &mut SharedPointer<Self, P>,
-        key: K,
-        value: V,
-        rightmost: bool,
-    ) -> InsertAction<K, V, P> {
-        if rightmost && leaf.keys.len() == NODE_SIZE && leaf.keys.last().unwrap().0 < key {
-            // The old leaf stays shared with snapshots.
-            return InsertAction::Split(key.clone(), Node::unit(key, value));
-        }
-        let leaf = SharedPointer::make_mut(leaf);
-        match slice_ext::binary_search_by(&leaf.keys, |(k, _)| k.cmp(&key)) {
+    fn insert<P: SharedPointerKind>(&mut self, key: K, value: V) -> InsertAction<K, V, P> {
+        match slice_ext::binary_search_by(&self.keys, |(k, _)| k.cmp(&key)) {
             Ok(i) => {
-                let (k, v) = mem::replace(&mut leaf.keys[i], (key, value));
+                let (k, v) = mem::replace(&mut self.keys[i], (key, value));
                 InsertAction::Replaced(k, v)
             }
-            Err(i) if leaf.keys.len() >= NODE_SIZE => leaf.split_leaf_insert(i, key, value),
+            Err(i) if self.keys.len() >= NODE_SIZE => self.split_leaf_insert(i, key, value),
             Err(i) => {
-                leaf.keys.insert(i, (key, value));
+                self.keys.insert(i, (key, value));
                 InsertAction::Inserted
             }
         }
@@ -615,8 +606,8 @@ impl<K: Ord + Clone, V: Clone> Leaf<K, V> {
 impl<K: Ord + Clone, V: Clone, P: SharedPointerKind> Node<K, V, P> {
     pub(crate) fn insert(&mut self, key: K, value: V) -> InsertAction<K, V, P> {
         match self {
-            Node::Branch(branch) => SharedPointer::make_mut(branch).insert(key, value, true),
-            Node::Leaf(leaf) => Leaf::insert(leaf, key, value, true),
+            Node::Branch(branch) => SharedPointer::make_mut(branch).insert(key, value),
+            Node::Leaf(leaf) => SharedPointer::make_mut(leaf).insert(key, value),
         }
     }
 
