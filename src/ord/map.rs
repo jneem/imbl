@@ -2479,6 +2479,12 @@ mod test {
         let mut empty: OrdMap<i32, i32> = OrdMap::new();
         assert_eq!(empty.iter_mut().next(), None);
 
+        let mut emptied = ordmap! {1 => 1};
+        emptied.remove(&1);
+        let emptied_snapshot = emptied.clone();
+        assert_eq!(emptied.iter_mut().next(), None);
+        assert!(emptied.ptr_eq(&emptied_snapshot));
+
         let mut map = ordmap! {1 => 1};
         let mut it = map.iter_mut();
         assert_eq!(it.len(), 1);
@@ -2551,6 +2557,40 @@ mod test {
         }
         let _ = map.iter().collect::<Vec<_>>();
         let _ = map.iter().rev().collect::<Vec<_>>();
+    }
+
+    #[test]
+    fn iter_mut_no_clone() {
+        let mut map = OrdMap::new();
+        for i in 0..10_000 {
+            map.insert(i, PanicOnClone);
+        }
+        let _ = map.iter_mut().collect::<Vec<_>>();
+    }
+
+    #[test]
+    fn iter_mut_copies_lazily() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct CountClones(Arc<AtomicUsize>);
+        impl Clone for CountClones {
+            fn clone(&self) -> Self {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Self(self.0.clone())
+            }
+        }
+
+        let clones = Arc::new(AtomicUsize::new(0));
+        let mut map = OrdMap::new();
+        for i in 0..1_000 {
+            map.insert(i, CountClones(clones.clone()));
+        }
+        let snapshot = map.clone();
+        assert!(map.iter_mut().next().is_some());
+        let copied = clones.load(Ordering::Relaxed);
+        assert!((1..=crate::nodes::btree::NODE_SIZE).contains(&copied));
+        drop(snapshot);
     }
 
     #[test]

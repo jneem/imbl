@@ -1373,8 +1373,14 @@ impl<'a, K: Clone, V: Clone, P: SharedPointerKind> IterMut<'a, K, V, P> {
             entries: Default::default(),
             remaining: len,
         };
+        if len == 0 {
+            return iter;
+        }
         match root {
-            Some(Node::Branch(branch)) => iter.push_branch(SharedPointer::make_mut(branch)),
+            Some(Node::Branch(branch)) => {
+                iter.stack.reserve_exact(branch.level());
+                iter.push_branch(SharedPointer::make_mut(branch));
+            }
             Some(Node::Leaf(leaf)) => iter.entries = SharedPointer::make_mut(leaf).keys.iter_mut(),
             None => {}
         }
