@@ -305,10 +305,8 @@ where
         if self.ptr_eq(other) {
             return diff;
         }
-        diff.it1.init(self.root.as_ref());
-        diff.it2.init(other.root.as_ref());
-        diff.it1.seek_to_first();
-        diff.it2.seek_to_first();
+        diff.it1
+            .init_diff(&mut diff.it2, self.root.as_ref(), other.root.as_ref());
         diff
     }
 
@@ -1995,6 +1993,9 @@ where
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
+            if self.it1.skip_if_shared_leaf(&mut self.it2) {
+                continue;
+            }
             match (self.it1.peek(), self.it2.peek()) {
                 (Some((k1, v1)), Some((k2, v2))) => match k1.cmp(k2) {
                     Ordering::Less => {
@@ -2851,6 +2852,101 @@ mod test {
                 );
             }
         }
+    }
+
+    #[test]
+    fn diff_shared_subtrees_across_heights_and_boundaries() {
+        use crate::nodes::btree::NODE_SIZE;
+
+        // Exact sequential-insert root-split thresholds: level 1 -> 2 and level 2 -> 3.
+        let median = NODE_SIZE / 2;
+        let l1_max = NODE_SIZE * median + NODE_SIZE;
+        let l2_max = NODE_SIZE * (median + 1) * median + l1_max;
+
+        // Height mismatch via a single-key root split at both ends.
+        let a: OrdMap<usize, usize> = (0..l2_max).map(|i| (i * 10 + 10, i)).collect();
+        let b_end = a.update(l2_max * 10 + 10, 0);
+        assert_eq!(
+            expected_diff(&a, &b_end),
+            a.diff(&b_end).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            expected_diff(&b_end, &a),
+            b_end.diff(&a).collect::<Vec<_>>()
+        );
+
+        let a_rev: OrdMap<usize, usize> = (0..l2_max).rev().map(|i| (i * 10 + 10, i)).collect();
+        let b_start = a_rev.update(0, 0);
+        assert_eq!(
+            expected_diff(&a_rev, &b_start),
+            a_rev.diff(&b_start).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            expected_diff(&b_start, &a_rev),
+            b_start.diff(&a_rev).collect::<Vec<_>>()
+        );
+
+        // Height >= 3 tree: updates/removals at edges and across branch boundaries,
+        // plus shrinking by 1-3 levels while keeping leftmost/rightmost subtrees shared.
+        let deep = b_end;
+        for k in [10, (l2_max / 2) * 10 + 10, l2_max * 10 + 10] {
+            let updated = deep.update(k, usize::MAX);
+            assert_eq!(
+                expected_diff(&deep, &updated),
+                deep.diff(&updated).collect::<Vec<_>>()
+            );
+            let removed = deep.without(&k);
+            assert_eq!(
+                expected_diff(&deep, &removed),
+                deep.diff(&removed).collect::<Vec<_>>()
+            );
+        }
+
+        let mut shrunk_to_leaf = deep.clone();
+        for i in median..=l2_max {
+            shrunk_to_leaf.remove(&(i * 10 + 10));
+        }
+        assert_eq!(
+            expected_diff(&deep, &shrunk_to_leaf),
+            deep.diff(&shrunk_to_leaf).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            expected_diff(&shrunk_to_leaf, &deep),
+            shrunk_to_leaf.diff(&deep).collect::<Vec<_>>()
+        );
+
+        let mut shrunk_right = deep.clone();
+        for i in 0..(l2_max - l1_max) {
+            shrunk_right.remove(&(i * 10 + 10));
+        }
+        assert_eq!(
+            expected_diff(&deep, &shrunk_right),
+            deep.diff(&shrunk_right).collect::<Vec<_>>()
+        );
+
+        // Empty retained root leaf (after removing the last entry).
+        let mut empty_retained = OrdMap::unit(1usize, 1usize);
+        empty_retained.remove(&1);
+        let empty_fresh: OrdMap<usize, usize> = OrdMap::new();
+        assert!(empty_retained.diff(&empty_fresh).next().is_none());
+        assert!(empty_fresh.diff(&empty_retained).next().is_none());
+        assert_eq!(
+            expected_diff(&empty_retained, &shrunk_to_leaf),
+            empty_retained.diff(&shrunk_to_leaf).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            expected_diff(&shrunk_to_leaf, &empty_retained),
+            shrunk_to_leaf.diff(&empty_retained).collect::<Vec<_>>()
+        );
+
+        // Shared leaves are skipped without comparing entry 0 against itself (even for NaN).
+        let nan_a: OrdMap<usize, f64> = (0..l1_max).map(|i| (i * 10, f64::NAN)).collect();
+        let last_key = (l1_max - 1) * 10;
+        let nan_b = nan_a.update(last_key, 1.0);
+        assert!(nan_a.diff(&nan_b).all(|item| match item {
+            DiffItem::Update { old: (&k, _), .. } => k > 0,
+            _ => false,
+        }));
     }
 
     fn expected_diff<'a, K, V, P>(
