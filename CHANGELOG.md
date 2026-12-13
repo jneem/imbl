@@ -12,6 +12,12 @@ adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.html).
 - `OrdMap::iter_mut` and `IntoIterator for &mut OrdMap`: mutable iteration in key
   order, copying shared nodes as they are reached. (#156)
 
+### Changed
+
+- Sped up `OrdMap::diff` (and diff-backed `PartialEq` / `OrdSet::diff`) by
+  skipping shared subtrees before descending, aligning mismatched branch levels,
+  and scanning contiguous shared siblings in bulk. (#187)
+
 ## [7.0.2] - 2026-09-09
 
 ### Added
