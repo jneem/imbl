@@ -1828,7 +1828,7 @@ where
         let Some(first) = entries.next() else {
             return;
         };
-        let next = if self.is_empty() {
+        let next = if self.root.is_none() {
             let (root, size, next) = Node::from_sorted_prefix(first, &mut entries);
             self.root = Some(root);
             self.size = size;
@@ -2489,15 +2489,17 @@ mod test {
 
     #[test]
     fn collect_sorted_handles_partial_levels() {
+        let branch_cap = NODE_SIZE * (NODE_SIZE + 1);
         for n in [
             0,
             1,
             NODE_SIZE - 1,
             NODE_SIZE,
             NODE_SIZE + 1,
-            NODE_SIZE * (NODE_SIZE + 1),
-            NODE_SIZE * (NODE_SIZE + 1) + 1,
-            NODE_SIZE * (NODE_SIZE + 1).pow(2) + 1,
+            branch_cap,
+            branch_cap + 1,
+            branch_cap + (NODE_SIZE / 2) * NODE_SIZE,
+            branch_cap * (NODE_SIZE + 1) + 1,
         ] {
             let entries = (0..n).map(|i| (i * 2, i));
             let mut map: OrdMap<usize, usize> = entries.clone().collect();
@@ -2505,23 +2507,16 @@ mod test {
             assert_eq!(map.len(), n);
             assert!(map.iter().map(|(&k, &v)| (k, v)).eq(entries));
             map.extend([(n * 2, n)]);
+            let check_each = n <= 2 * branch_cap;
             for key in (0..=n).rev() {
                 assert_eq!(map.remove(&(key * 2)), Some(key));
+                if check_each {
+                    map.check_sane();
+                }
             }
             map.check_sane();
         }
     }
-
-    #[test]
-    fn collect_sorted_keeps_valid_branches_during_deletes() {
-        let n = 400usize;
-        let mut map: OrdMap<usize, usize> = (0..n).map(|key| (key, key)).collect();
-        for key in (0..n).rev() {
-            assert_eq!(map.remove(&key), Some(key));
-            map.check_sane();
-        }
-    }
-
     #[test]
     fn collect_and_extend_fall_back_at_the_first_disorder() {
         let n = 2 * NODE_SIZE * (NODE_SIZE + 1);
@@ -2587,12 +2582,119 @@ mod test {
         let mut map: OrdMap<usize, usize> = (0..n).map(|key| (key, key)).collect();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             map.extend((n..).map(|key| {
-                assert!(key < n + 2 * NODE_SIZE + 1);
+                assert!(key < n + n + 2 * NODE_SIZE);
                 (key, key)
             }));
         }));
         assert!(result.is_err());
-        assert_eq!(map.len(), n + 2 * NODE_SIZE);
+        assert_eq!(map.len(), 2 * n);
+        map.check_sane();
+    }
+
+    #[test]
+    fn extend_sorted_tail_handles_multi_branch_batches() {
+        let branch_cap = NODE_SIZE * (NODE_SIZE + 1);
+        for (base_size, extra) in [
+            (1, branch_cap + 1),
+            (NODE_SIZE, branch_cap + 1),
+            (branch_cap, branch_cap + 1),
+            (
+                branch_cap * (NODE_SIZE + 1),
+                branch_cap * (NODE_SIZE + 1) + 1,
+            ),
+        ] {
+            let before: OrdMap<usize, usize> = (0..base_size).map(|k| (k, k)).collect();
+            let mut after = before.clone();
+            after.extend((base_size..base_size + extra).map(|k| (k, k)));
+            after.check_sane();
+            assert_eq!(after.len(), base_size + extra);
+            assert!(after
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .eq((0..base_size + extra).map(|k| (k, k))));
+            before.check_sane();
+        }
+    }
+
+    #[test]
+    fn sorted_ops_avoid_redundant_key_clones() {
+        use std::cell::Cell;
+        thread_local! {
+            static CLONES: Cell<usize> = const { Cell::new(0) };
+            static PANIC_ON: Cell<Option<usize>> = const { Cell::new(None) };
+        }
+        #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+        struct CountKey(usize);
+        impl Clone for CountKey {
+            fn clone(&self) -> Self {
+                assert!(PANIC_ON.with(Cell::get) != Some(self.0), "clone panic");
+                CLONES.with(|c| c.set(c.get() + 1));
+                CountKey(self.0)
+            }
+        }
+
+        // Removing a missing key or the sole key in a sparse rightmost leaf does not clone entries.
+        let mut sparse: OrdMap<CountKey, usize> =
+            (0..=NODE_SIZE).map(|k| (CountKey(k), k)).collect();
+        CLONES.with(|c| c.set(0));
+        assert_eq!(sparse.remove(&CountKey(NODE_SIZE + 1)), None);
+        assert_eq!(sparse.remove(&CountKey(NODE_SIZE)), Some(NODE_SIZE));
+        assert_eq!(CLONES.with(Cell::get), 0);
+        sparse.check_sane();
+        assert_eq!(
+            sparse.get_max(),
+            Some(&(CountKey(NODE_SIZE - 1), NODE_SIZE - 1))
+        );
+        for k in 0..NODE_SIZE {
+            assert_eq!(sparse.get(&CountKey(k)), Some(&k));
+        }
+
+        // A separator clone panic during fallback leaf split keeps the map intact.
+        let mut split_map: OrdMap<CountKey, usize> = OrdMap::new();
+        PANIC_ON.with(|p| p.set(Some(NODE_SIZE - 1)));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            split_map.extend(
+                (0..=NODE_SIZE)
+                    .map(|k| (CountKey(k * 2), k))
+                    .chain([(CountKey(NODE_SIZE - 1), 999)]),
+            );
+        }));
+        PANIC_ON.with(|p| p.set(None));
+        assert!(result.is_err());
+        assert_eq!(split_map.len(), NODE_SIZE + 1);
+        split_map.check_sane();
+        for k in 0..=NODE_SIZE {
+            assert_eq!(split_map.get(&CountKey(k * 2)), Some(&k));
+        }
+        let branch_cap = NODE_SIZE * (NODE_SIZE + 1);
+        // Two full level-1 branches have 2*(NODE_SIZE+1) leaves and 2*(NODE_SIZE+1)-1 internal keys.
+        CLONES.with(|c| c.set(0));
+        let two_branches: OrdMap<CountKey, usize> =
+            (0..2 * branch_cap).map(|k| (CountKey(k), k)).collect();
+        assert_eq!(CLONES.with(Cell::get), 2 * (NODE_SIZE + 1) - 1);
+        two_branches.check_sane();
+
+        // Appending a >= THIRD-key branch to a shared full level-1 root keeps the old root shared.
+        let before: OrdMap<CountKey, usize> = (0..branch_cap).map(|k| (CountKey(k), k)).collect();
+        let mut after = before.clone();
+        let extra_leaves = NODE_SIZE / 3 + 1;
+        CLONES.with(|c| c.set(0));
+        after.extend((branch_cap..branch_cap + NODE_SIZE * extra_leaves).map(|k| (CountKey(k), k)));
+        assert_eq!(CLONES.with(Cell::get), extra_leaves);
+        after.check_sane();
+        before.check_sane();
+    }
+
+    #[test]
+    fn extend_reuses_retained_empty_root_leaf() {
+        let mut map: OrdMap<usize, usize> = OrdMap::unit(0, 0);
+        let slot_ptr = map.get(&0).unwrap() as *const usize;
+        assert_eq!(map.remove(&0), Some(0));
+        map.extend([(1usize, 1usize)]);
+        assert!(std::ptr::eq(map.get(&1).unwrap(), slot_ptr));
+        assert_eq!(map.remove(&1), Some(1));
+        map.extend([(2usize, 2usize), (3, 3)]);
+        assert!(std::ptr::eq(map.get(&2).unwrap(), slot_ptr));
         map.check_sane();
     }
 
