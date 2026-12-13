@@ -1818,6 +1818,14 @@ where
     V: Clone + From<RV>,
     P: SharedPointerKind,
 {
+    /// Insert all key/value pairs from an iterator into the map, overwriting
+    /// existing values on duplicate keys.
+    ///
+    /// Runs faster when the iterator starts with strictly increasing keys that
+    /// are greater than any key already in the map.
+    ///
+    /// Time: O(m log(n + m)) for `m` entries into a map of size `n`
+    /// (O(m) on a new empty map with strictly increasing keys)
     fn extend<I>(&mut self, iter: I)
     where
         I: IntoIterator<Item = (RK, RV)>,
@@ -2205,6 +2213,10 @@ where
     V: Clone + From<RV>,
     P: SharedPointerKind,
 {
+    /// Construct a map from an iterator of key/value pairs. If the iterator
+    /// yields duplicate keys, later values overwrite earlier ones.
+    ///
+    /// Time: O(n log n), or O(n) when the keys are strictly increasing
     fn from_iter<T>(i: T) -> Self
     where
         T: IntoIterator<Item = (RK, RV)>,
@@ -3191,9 +3203,9 @@ mod test {
         );
 
         let conv_a: OrdMap<usize, f64> = (0..=NODE_SIZE)
-            .map(|i| (i * 10, if i == median { f64::NAN } else { 0.0 }))
+            .map(|i| (i * 10, if i == NODE_SIZE { f64::NAN } else { 0.0 }))
             .collect();
-        let removed_key = (median - 1) * 10;
+        let removed_key = (NODE_SIZE - 1) * 10;
         let conv_b = conv_a.without(&removed_key);
         let mut conv_diff = conv_a.diff(&conv_b);
         assert_eq!(conv_diff.next(), Some(DiffItem::Remove(&removed_key, &0.0)));

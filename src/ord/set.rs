@@ -813,13 +813,18 @@ where
     A: Ord + Clone + From<R>,
     P: SharedPointerKind,
 {
+    /// Insert all values from an iterator into the set.
+    ///
+    /// Runs faster when the iterator starts with strictly increasing values
+    /// that are greater than any value already in the set.
+    ///
+    /// Time: O(m log(n + m)) for `m` values into a set of size `n`
+    /// (O(m) on a new empty set with strictly increasing values)
     fn extend<I>(&mut self, iter: I)
     where
         I: IntoIterator<Item = R>,
     {
-        for value in iter {
-            self.insert(From::from(value));
-        }
+        self.map.extend(iter.into_iter().map(|v| (v, ())));
     }
 }
 
@@ -1028,15 +1033,16 @@ where
     A: Ord + Clone + From<R>,
     P: SharedPointerKind,
 {
+    /// Construct a set from an iterator of values.
+    ///
+    /// Time: O(n log n), or O(n) when the values are strictly increasing
     fn from_iter<T>(i: T) -> Self
     where
         T: IntoIterator<Item = R>,
     {
-        let mut out = Self::new();
-        for item in i {
-            out.insert(From::from(item));
+        GenericOrdSet {
+            map: i.into_iter().map(|v| (v, ())).collect(),
         }
-        out
     }
 }
 
@@ -1226,6 +1232,17 @@ mod test {
             assert_eq!(b.cmp(&a), expected.reverse());
             assert_eq!(b.partial_cmp(&a), Some(expected.reverse()));
         }
+    }
+
+    #[test]
+    fn collect_and_extend_sorted_runs() {
+        let n = 400usize;
+        let before: OrdSet<usize> = (0..n).collect();
+        before.check_sane();
+        let mut after = before.clone();
+        after.extend((n..n + 200).chain([n + 199, 0, n + 200]));
+        after.check_sane();
+        assert!(after.iter().copied().eq(0..=n + 200));
     }
 
     proptest! {

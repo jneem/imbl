@@ -22,6 +22,9 @@ adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.html).
   shared subtrees (keeping `PartialEq` and `PartialOrd` consistent on shared
   `NaN` values). (#190)
 
+- Bulk-build strictly increasing inputs in `OrdMap` and `OrdSet` `FromIterator`
+  and `Extend`, and fast-path extending past the current maximum key. (#188)
+
 ## [7.0.2] - 2026-09-09
 
 ### Added
