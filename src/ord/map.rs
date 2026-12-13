@@ -2939,14 +2939,30 @@ mod test {
             shrunk_to_leaf.diff(&empty_retained).collect::<Vec<_>>()
         );
 
-        // Shared leaves are skipped without comparing entry 0 against itself (even for NaN).
+        // Shared leaves are skipped without comparing entry 0 against itself (even for NaN values),
+        // both on init (shared prefix) and after a one-sided step converges onto a shared leaf.
         let nan_a: OrdMap<usize, f64> = (0..l1_max).map(|i| (i * 10, f64::NAN)).collect();
         let last_key = (l1_max - 1) * 10;
         let nan_b = nan_a.update(last_key, 1.0);
-        assert!(nan_a.diff(&nan_b).all(|item| match item {
-            DiffItem::Update { old: (&k, _), .. } => k > 0,
-            _ => false,
-        }));
+        let nan_keys: Vec<usize> = nan_a
+            .diff(&nan_b)
+            .map(|item| match item {
+                DiffItem::Update { old: (&k, _), .. } => k,
+                other => panic!("unexpected diff item: {:?}", other),
+            })
+            .collect();
+        assert!(nan_keys.contains(&last_key));
+        assert!(!nan_keys.contains(&0));
+
+        let conv_a: OrdMap<usize, f64> = (0..=NODE_SIZE)
+            .map(|i| (i * 10, if i == median { f64::NAN } else { 0.0 }))
+            .collect();
+        let removed_key = (median - 1) * 10;
+        let conv_b = conv_a.without(&removed_key);
+        let mut conv_diff = conv_a.diff(&conv_b);
+        assert_eq!(conv_diff.next(), Some(DiffItem::Remove(&removed_key, &0.0)));
+        assert_eq!(conv_diff.next(), None);
+        assert_eq!(conv_diff.next(), None);
     }
 
     fn expected_diff<'a, K, V, P>(
