@@ -746,7 +746,7 @@ impl<A: Ord, P: SharedPointerKind> PartialOrd for GenericOrdSet<A, P> {
 
 impl<A: Ord, P: SharedPointerKind> Ord for GenericOrdSet<A, P> {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.iter().cmp(other.iter())
+        self.map.cmp(&other.map)
     }
 }
 
@@ -1200,6 +1200,32 @@ mod test {
         assert_eq!(vec![1, 2, 3], range);
         let range: Vec<i32> = set.range(..=3).rev().cloned().collect();
         assert_eq!(vec![3, 2, 1], range);
+    }
+
+    #[test]
+    fn ord_matches_iter_with_shared_subtrees() {
+        use crate::nodes::btree::NODE_SIZE;
+
+        let n = NODE_SIZE * (NODE_SIZE + 2);
+        let a: OrdSet<usize> = (0..n).map(|i| i * 10 + 10).collect();
+        let mut empty_retained = OrdSet::unit(1usize);
+        empty_retained.remove(&1);
+
+        for b in [
+            a.clone(),
+            a.update(0),
+            a.update(n * 10 + 10),
+            a.without(&10),
+            a.without(&((n / 2) * 10 + 10)),
+            a.without(&(n * 10)),
+            empty_retained,
+        ] {
+            let expected = a.iter().cmp(b.iter());
+            assert_eq!(a.cmp(&b), expected);
+            assert_eq!(a.partial_cmp(&b), Some(expected));
+            assert_eq!(b.cmp(&a), expected.reverse());
+            assert_eq!(b.partial_cmp(&a), Some(expected.reverse()));
+        }
     }
 
     proptest! {
