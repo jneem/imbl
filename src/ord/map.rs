@@ -290,11 +290,14 @@ where
     /// another, i.e. the set of entries to add, update, or remove to
     /// this map in order to make it equal to the other map.
     ///
-    /// This function will avoid visiting nodes which are shared
-    /// between the two sets, meaning that even very large sets can be
-    /// compared quickly if most of their structure is shared.
+    /// Shared subtrees are skipped by pointer equality without comparing
+    /// their entries, so large maps with shared structure compare quickly.
+    /// Because entries in skipped subtrees are not compared, they are
+    /// treated as unchanged even for non-reflexive [`PartialEq`] values
+    /// such as `f64::NAN`.
     ///
-    /// Time: O(n) where n is the size of the larger map.
+    /// Time: O(n) worst case, where n is the size of the larger map;
+    /// O(log n) for a single-entry edit to a cloned map.
     #[must_use]
     pub fn diff<'a, 'b>(&'a self, other: &'b Self) -> DiffIter<'a, 'b, K, V, P> {
         let mut diff = DiffIter {
