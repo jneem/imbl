@@ -18,6 +18,10 @@ adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.html).
   skipping shared subtrees before descending, aligning mismatched branch levels,
   and scanning contiguous shared siblings in bulk. (#187)
 
+- Sped up `OrdMap::partial_cmp`, `OrdMap::cmp`, and `OrdSet::cmp` by skipping
+  shared subtrees (keeping `PartialEq` and `PartialOrd` consistent on shared
+  `NaN` values). (#190)
+
 ## [7.0.2] - 2026-09-09
 
 ### Added

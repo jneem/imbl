@@ -1696,6 +1696,42 @@ where
 
 impl<K: Ord + Eq, V: Eq, P: SharedPointerKind> Eq for GenericOrdMap<K, V, P> {}
 
+impl<K, V, P> GenericOrdMap<K, V, P>
+where
+    K: Ord,
+    P: SharedPointerKind,
+{
+    #[inline]
+    fn compare_with<F>(&self, other: &Self, mut cmp_val: F) -> Option<Ordering>
+    where
+        F: FnMut(&V, &V) -> Option<Ordering>,
+    {
+        if self.ptr_eq(other) {
+            return Some(Ordering::Equal);
+        }
+        let mut it1 = Cursor::empty();
+        let mut it2 = Cursor::empty();
+        it1.init_diff(&mut it2, self.root.as_ref(), other.root.as_ref());
+        loop {
+            if it1.skip_if_shared_leaf(&mut it2) {
+                continue;
+            }
+            match (it1.peek(), it2.peek()) {
+                (Some((k1, v1)), Some((k2, v2))) => match k1.cmp(k2) {
+                    Ordering::Equal => match cmp_val(v1, v2) {
+                        Some(Ordering::Equal) => it1.advance_skipping_shared(&mut it2),
+                        ord => return ord,
+                    },
+                    ord => return Some(ord),
+                },
+                (Some(_), None) => return Some(Ordering::Greater),
+                (None, Some(_)) => return Some(Ordering::Less),
+                (None, None) => return Some(Ordering::Equal),
+            }
+        }
+    }
+}
+
 // TODO: Support PartialOrd for OrdMap that have different P
 impl<K, V, P> PartialOrd for GenericOrdMap<K, V, P>
 where
@@ -1704,7 +1740,7 @@ where
     P: SharedPointerKind,
 {
     fn partial_cmp(&self, other: &GenericOrdMap<K, V, P>) -> Option<Ordering> {
-        self.iter().partial_cmp(other.iter())
+        self.compare_with(other, PartialOrd::partial_cmp)
     }
 }
 
@@ -1715,7 +1751,7 @@ where
     P: SharedPointerKind,
 {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.iter().cmp(other.iter())
+        self.compare_with(other, |a, b| Some(a.cmp(b))).unwrap()
     }
 }
 
@@ -2929,6 +2965,71 @@ mod test {
         assert_eq!(conv_diff.next(), None);
     }
 
+    #[test]
+    fn ord_and_partial_ord_skip_shared_subtrees() {
+        use crate::nodes::btree::NODE_SIZE;
+
+        fn assert_ord_both(a: &OrdMap<usize, usize>, b: &OrdMap<usize, usize>) {
+            let ab = a.iter().cmp(b.iter());
+            assert_eq!(a.cmp(b), ab);
+            assert_eq!(a.partial_cmp(b), Some(ab));
+            assert_eq!(b.cmp(a), ab.reverse());
+            assert_eq!(b.partial_cmp(a), Some(ab.reverse()));
+        }
+
+        let median = NODE_SIZE / 2;
+        let l1_max = NODE_SIZE * median + NODE_SIZE;
+        let l2_max = NODE_SIZE * (median + 1) * median + l1_max;
+
+        let a: OrdMap<usize, usize> = (0..l2_max).map(|i| (i * 10 + 10, i)).collect();
+        assert_ord_both(&a, &a.clone());
+
+        // Height mismatch via 1-key root split at both ends.
+        let deep = a.update(l2_max * 10 + 10, 0);
+        assert_ord_both(&a, &deep);
+        let a_rev: OrdMap<usize, usize> = (0..l2_max).rev().map(|i| (i * 10 + 10, i)).collect();
+        assert_ord_both(&a_rev, &a_rev.update(0, 0));
+
+        // Height >= 3 updates/removals and shrinking across levels.
+        for k in [10, (l2_max / 2) * 10 + 10, l2_max * 10 + 10] {
+            assert_ord_both(&deep, &deep.update(k, usize::MAX));
+            assert_ord_both(&deep, &deep.without(&k));
+        }
+        let mut shrunk = deep.clone();
+        for i in median..=l2_max {
+            shrunk.remove(&(i * 10 + 10));
+        }
+        assert_ord_both(&deep, &shrunk);
+
+        // Empty retained root leaf.
+        let mut empty_retained = OrdMap::unit(1usize, 1usize);
+        empty_retained.remove(&1);
+        assert_ord_both(&empty_retained, &OrdMap::new());
+        assert_ord_both(&empty_retained, &shrunk);
+
+        // PartialEq and PartialOrd agree on NaN in shared and unshared leaves.
+        let nan_a: OrdMap<usize, f64> = (0..=NODE_SIZE)
+            .map(|i| (i, if i == 0 { f64::NAN } else { 0.0 }))
+            .collect();
+        let nan_same = nan_a.update(NODE_SIZE, 0.0);
+        assert_eq!(nan_a, nan_same);
+        assert_eq!(nan_a.partial_cmp(&nan_same), Some(Ordering::Equal));
+        assert!(nan_a <= nan_same && nan_a >= nan_same);
+
+        let nan_greater = nan_a.update(NODE_SIZE, 1.0);
+        assert_ne!(nan_a, nan_greater);
+        assert_eq!(nan_a.partial_cmp(&nan_greater), Some(Ordering::Less));
+        assert!(nan_a < nan_greater);
+
+        let nan_prefix = nan_a.update(NODE_SIZE + 1, 0.0);
+        assert_ne!(nan_a, nan_prefix);
+        assert_eq!(nan_a.partial_cmp(&nan_prefix), Some(Ordering::Less));
+
+        let nan_unshared = nan_a.update(0, f64::NAN);
+        assert_ne!(nan_a, nan_unshared);
+        assert_eq!(nan_a.partial_cmp(&nan_unshared), None);
+    }
+
     fn expected_diff<'a, K, V, P>(
         a: &'a GenericOrdMap<K, V, P>,
         b: &'a GenericOrdMap<K, V, P>,
@@ -3215,6 +3316,10 @@ mod test {
             let diff: Vec<_> = a.diff(&b).collect();
             let expected = expected_diff(&a, &b);
             assert_eq!(expected, diff);
+            let expected_ord = a.iter().cmp(b.iter());
+            assert_eq!(a.cmp(&b), expected_ord);
+            assert_eq!(a.partial_cmp(&b), Some(expected_ord));
+            assert_eq!(b.cmp(&a), expected_ord.reverse());
         }
 
         #[test]
