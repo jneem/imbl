@@ -1191,78 +1191,167 @@ impl<'a, K, V, P: SharedPointerKind> Cursor<'a, K, V, P> {
         }
     }
 
-    /// Advances this cursor and `other` past their current entries, whose
-    /// keys the caller has verified to be equal, skipping in bulk over any
-    /// run of nodes shared between the two trees.
-    ///
-    /// Skipping is sound only for whole shared subtrees: pointer equality
-    /// implies equal contents, so a shared subtree contributes nothing to a
-    /// diff. When both cursors sit at the same position of the same shared
-    /// leaf, the rest of that leaf (and any run of shared ancestors) can be
-    /// dropped wholesale. But as soon as a cursor lands on an entry of an
-    /// unshared leaf, that entry has not been compared yet, and the cursors
-    /// must stop there so the caller can compare it.
-    pub(crate) fn advance_skipping_shared<'b>(&mut self, other: &mut Cursor<'b, K, V, P>) {
-        // The current implementation is not optimal as it will still visit
-        // the boundary nodes of shared subtrees before skipping them. But it
-        // requires very little additional code, and still improves
-        // performance when there are shared nodes.
-        debug_assert!(self.leaf.is_some());
-        debug_assert!(other.leaf.is_some());
-        // Whether the entries at the cursors' current positions have already
-        // been compared by the caller; only such entries may be stepped past
-        // without looking at them.
-        let mut current_pair_compared = true;
-        while let (Some(this), Some(that)) = (self.leaf, other.leaf) {
-            if std::ptr::eq(this.1, that.1) && this.0 == that.0 {
-                // Same leaf at the same position: the rest of this leaf is
-                // identical in both trees, as is any contiguous run of
-                // shared ancestors above it.
-                self.leaf = None;
-                other.leaf = None;
-                let shared_levels = self
-                    .stack
-                    .iter()
-                    .rev()
-                    .zip(other.stack.iter().rev())
-                    .take_while(|(this, that)| std::ptr::eq(this.1, that.1) && this.0 == that.0)
-                    .count();
-                if shared_levels != 0 {
-                    self.stack.drain(self.stack.len() - shared_levels..);
-                    other.stack.drain(other.stack.len() - shared_levels..);
-                }
-            } else if !current_pair_compared {
-                // Unshared leaves holding entries the caller has not seen:
-                // stop here so the caller can compare them.
-                return;
-            }
-            self.next();
-            other.next();
-            current_pair_compared = false;
+    pub(crate) fn init_diff<'b>(
+        &mut self,
+        other: &mut Cursor<'b, K, V, P>,
+        left: Option<&'a Node<K, V, P>>,
+        right: Option<&'b Node<K, V, P>>,
+    ) {
+        self.init(left);
+        other.init(right);
+        if let (Some(&l), Some(&r)) = (self.stack.last(), other.stack.last()) {
+            self.descend_to_unshared_leaves(other, Some(l), Some(r));
+        } else {
+            self.seek_to_first();
+            other.seek_to_first();
         }
     }
 
-    pub(crate) fn next(&mut self) -> Option<&'a (K, V)> {
-        loop {
-            if let Some((i, leaf)) = &mut self.leaf {
-                if *i + 1 < leaf.keys.len() {
-                    *i += 1;
-                    return leaf.keys.get(*i);
-                }
-                self.leaf = None;
+    /// Skips a shared leaf (and any shared subtrees after it) when both cursors
+    /// sit at the same leaf position.
+    #[inline]
+    pub(crate) fn skip_if_shared_leaf<'b>(&mut self, other: &mut Cursor<'b, K, V, P>) -> bool {
+        if let (Some((i, a)), Some((j, b))) = (self.leaf, other.leaf) {
+            if std::ptr::eq(a, b) && i == j {
+                self.skip_shared_leaf(other);
+                return true;
             }
-            let Some((i, branch)) = self.stack.last_mut() else {
-                break;
+        }
+        false
+    }
+
+    /// Steps past the current equal-key pair, then skips shared subtrees.
+    #[inline]
+    pub(crate) fn advance_skipping_shared<'b>(&mut self, other: &mut Cursor<'b, K, V, P>) {
+        match (self.advance_leaf(), other.advance_leaf()) {
+            (Some(_), Some(_)) => (),
+            (None, Some(_)) => {
+                self.next_leaf();
+            }
+            (Some(_), None) => {
+                other.next_leaf();
+            }
+            (None, None) => {
+                let (left, right) = (self.advance_child(1), other.advance_child(1));
+                self.descend_to_unshared_leaves(other, left, right);
+            }
+        }
+    }
+
+    #[cold]
+    fn skip_shared_leaf<'b>(&mut self, other: &mut Cursor<'b, K, V, P>) {
+        self.leaf = None;
+        other.leaf = None;
+        let shared = self
+            .stack
+            .iter()
+            .rev()
+            .zip(other.stack.iter().rev())
+            .take_while(|((i, a), (j, b))| i == j && std::ptr::eq(*a, *b))
+            .count();
+        self.stack.truncate(self.stack.len() - shared);
+        other.stack.truncate(other.stack.len() - shared);
+        let (left, right) = (self.advance_child(1), other.advance_child(1));
+        self.descend_to_unshared_leaves(other, left, right);
+    }
+
+    fn descend_to_unshared_leaves<'b>(
+        &mut self,
+        other: &mut Cursor<'b, K, V, P>,
+        mut left: Option<(usize, &'a Branch<K, V, P>)>,
+        mut right: Option<(usize, &'b Branch<K, V, P>)>,
+    ) {
+        // Each pending child is wholly unvisited, so matching pointers let both cursors skip it.
+        while let (Some((i, a)), Some((j, b))) = (left, right) {
+            let skip = match (&a.children, &b.children) {
+                (
+                    Children::Branches {
+                        branches: ab,
+                        level: la,
+                    },
+                    Children::Branches {
+                        branches: bb,
+                        level: lb,
+                    },
+                ) if la == lb => {
+                    if !SharedPointer::ptr_eq(&ab[i], &bb[j]) {
+                        let (ca, cb) = (&*ab[i], &*bb[j]);
+                        self.stack.push((0, ca));
+                        other.stack.push((0, cb));
+                        left = Some((0, ca));
+                        right = Some((0, cb));
+                        continue;
+                    }
+                    1 + shared_prefix(&ab[i + 1..], &bb[j + 1..])
+                }
+                (Children::Branches { branches: ab, .. }, _) if a.level() > b.level() => {
+                    let ca = &*ab[i];
+                    self.stack.push((0, ca));
+                    left = Some((0, ca));
+                    continue;
+                }
+                (_, Children::Branches { branches: bb, .. }) if b.level() > a.level() => {
+                    let cb = &*bb[j];
+                    other.stack.push((0, cb));
+                    right = Some((0, cb));
+                    continue;
+                }
+                (Children::Leaves { leaves: al }, Children::Leaves { leaves: bl }) => {
+                    if !SharedPointer::ptr_eq(&al[i], &bl[j]) {
+                        self.leaf = Some((0, &al[i]));
+                        other.leaf = Some((0, &bl[j]));
+                        return;
+                    }
+                    1 + shared_prefix(&al[i + 1..], &bl[j + 1..])
+                }
+                _ => unreachable!(),
             };
-            if *i + 1 < branch.children.len() {
+            left = self.advance_child(skip);
+            right = other.advance_child(skip);
+        }
+        self.descend_child(left);
+        other.descend_child(right);
+    }
+
+    #[inline]
+    fn advance_leaf(&mut self) -> Option<&'a (K, V)> {
+        if let Some((i, leaf)) = &mut self.leaf {
+            if *i + 1 < leaf.keys.len() {
                 *i += 1;
-                let (i, branch) = (*i, *branch);
-                self.push_child(branch, i);
-                break;
+                return leaf.keys.get(*i);
+            }
+            self.leaf = None;
+        }
+        None
+    }
+
+    fn advance_child(&mut self, mut step: usize) -> Option<(usize, &'a Branch<K, V, P>)> {
+        while let Some((i, branch)) = self.stack.last_mut() {
+            if *i + step < branch.children.len() {
+                *i += step;
+                return Some((*i, *branch));
             }
             self.stack.pop();
+            step = 1;
         }
+        None
+    }
+
+    fn descend_child(&mut self, next: Option<(usize, &'a Branch<K, V, P>)>) -> Option<&'a (K, V)> {
+        let (i, branch) = next?;
+        self.push_child(branch, i);
         self.seek_to_first()
+    }
+
+    #[inline(never)]
+    fn next_leaf(&mut self) -> Option<&'a (K, V)> {
+        let next = self.advance_child(1);
+        self.descend_child(next)
+    }
+
+    #[inline]
+    pub(crate) fn next(&mut self) -> Option<&'a (K, V)> {
+        self.advance_leaf().or_else(|| self.next_leaf())
     }
 
     fn prev(&mut self) -> Option<&'a (K, V)> {
@@ -1295,6 +1384,16 @@ impl<'a, K, V, P: SharedPointerKind> Cursor<'a, K, V, P> {
             None
         }
     }
+}
+
+fn shared_prefix<T, P: SharedPointerKind>(
+    a: &[SharedPointer<T, P>],
+    b: &[SharedPointer<T, P>],
+) -> usize {
+    a.iter()
+        .zip(b.iter())
+        .take_while(|(x, y)| SharedPointer::ptr_eq(x, y))
+        .count()
 }
 
 mod slice_ext {
