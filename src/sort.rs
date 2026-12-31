@@ -55,10 +55,22 @@ where
         }
     }
 
-    // If by accident we picked the minimum element as a pivot, we just call sort again with the
-    // rest of the vector.
+    // If we picked a minimum element as the pivot, move the items equal to it to the front, where
+    // they're already in place, and only sort what's left. Recursing on the whole rest would take
+    // one stack frame per equal item.
     if less_count == 0 {
-        do_quicksort(rest, cmp, rng);
+        let (mut equal, mut greater) = rest.split_at(equal_count);
+        let mut next = 0;
+        for index in 0..equal.len() {
+            if cmp(equal.index(index), pivot_item) != Ordering::Equal {
+                while cmp(greater.index(next), pivot_item) != Ordering::Equal {
+                    next += 1;
+                }
+                mem::swap(equal.index_mut(index), greater.index_mut(next));
+                next += 1;
+            }
+        }
+        do_quicksort(greater, cmp, rng);
         return;
     }
 
@@ -200,6 +212,17 @@ mod test {
             if len > 1 {
                 quicksort(vec.focus_mut(), &Ord::cmp);
             }
+            assert!(is_sorted(vec));
+        }
+    }
+
+    #[test]
+    fn sort_many_equal_items() {
+        // Mostly equal items, with and without smaller and larger ones mixed in.
+        for modulus in [1, 2, 3] {
+            let mut vec: crate::Vector<usize> = (0..100_000).map(|i| i % modulus).collect();
+            vec.sort();
+            assert_eq!(100_000, vec.len());
             assert!(is_sorted(vec));
         }
     }
