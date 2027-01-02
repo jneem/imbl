@@ -1309,11 +1309,15 @@ impl<A: Clone, P: SharedPointerKind> GenericVector<A, P> {
     }
 
     /// Construct a vector of the first `count` elements from the
-    /// current vector.
+    /// current vector. If `count` is greater than or equal to the
+    /// length of the vector, the whole vector is returned.
     ///
     /// Time: O(log n)
     #[must_use]
     pub fn take(&self, count: usize) -> Self {
+        if count >= self.len() {
+            return self.clone();
+        }
         // FIXME can be made more efficient by dropping the unwanted side without constructing it
         let mut left = self.clone();
         let _ = left.split_off(count);
@@ -2634,6 +2638,15 @@ mod test {
         while !v.is_empty() {
             v = v.take(v.len() - 1);
         }
+    }
+
+    #[test]
+    fn take_more_than_len() {
+        let v = Vector::from_iter(0..3);
+        assert_eq!(v.take(3), v);
+        assert_eq!(v.take(4), v);
+        assert_eq!(v.take(usize::MAX), v);
+        assert_eq!(Vector::<i32>::new().take(1), Vector::new());
     }
 
     #[cfg_attr(miri, ignore)]
